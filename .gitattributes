@@ -1,0 +1,2 @@
+# The Supervisor runs these on Linux; CRLF breaks the shebang.
+*.sh text eol=lf

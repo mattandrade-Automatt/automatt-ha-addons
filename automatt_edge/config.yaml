@@ -1,0 +1,27 @@
+# AutoMatt Edge as a Home Assistant OS add-on (ADR-0014).
+#
+# The same agent as the Ubuntu .deb. Version tracks edge/pyproject.toml;
+# sync.py keeps the two in step.
+name: AutoMatt Edge
+version: "0.2.0"
+slug: automatt_edge
+description: Connects this Home Assistant to the AutoMatt host portal.
+url: https://automatt.tech
+arch:
+  - aarch64
+  - amd64
+# The Home Assistant base image brings its own init.
+init: false
+startup: application
+boot: auto
+# Reads device states and runs lock, light and climate commands. The
+# Supervisor's proxy hands the add-on a token, so nobody creates one.
+homeassistant_api: true
+options:
+  portal_url: "https://api.automatt.tech"
+  pairing_code: ""
+  log_level: info
+schema:
+  portal_url: url
+  pairing_code: str?
+  log_level: list(debug|info|warning|error)

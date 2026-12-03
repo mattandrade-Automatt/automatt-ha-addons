@@ -1,0 +1,11 @@
+Copyright (c) 2026 AutoMatt. All rights reserved.
+
+This software is provided for use with the AutoMatt service only. No licence
+is granted to copy, modify, distribute or use it for any other purpose
+without written permission from AutoMatt.
+
+Third-party components in automatt_edge/app/vendor are distributed under
+their own licences, included alongside them:
+
+  paho-mqtt   Eclipse Public License 2.0 or Eclipse Distribution License 1.0
+  websockets  BSD 3-Clause License

@@ -1,0 +1,14 @@
+configuration:
+  portal_url:
+    name: Portal address
+    description: >-
+      The AutoMatt portal this property is managed from. Leave the default
+      unless AutoMatt support gives you a different address.
+  pairing_code:
+    name: Pairing code
+    description: >-
+      From the portal: the property → Settings → Appliance → Set up →
+      Generate a code manually. Used once, then cleared.
+  log_level:
+    name: Log level
+    description: How much the add-on writes to its log.
