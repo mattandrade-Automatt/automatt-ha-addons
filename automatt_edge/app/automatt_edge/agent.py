@@ -21,7 +21,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
+import socket
 import ssl
 import sys
 import time
@@ -67,6 +69,15 @@ REMOTE_STATE = "remote.json"
 # Capabilities whose events must overtake a backlog when a link recovers.
 CRITICAL_CAPABILITIES = {"leak", "smoke_co", "access", "contact"}
 
+# The broker's own port (8883) is the way in. Some building and hotel networks
+# only let web ports out, so after this long without ANY answer from the
+# broker the agent tries the same broker over 443 (a TLS WebSocket through the
+# API host), and it checks hourly whether 8883 works again. A broker that
+# answers and refuses (bad password) is not a network problem: no switch.
+FALLBACK_AFTER_SECONDS = 90
+DIRECT_RETRY_SECONDS = 3600
+FALLBACK_PATH = "/v1/edge/mqtt"
+
 
 def _agent_version() -> str:
     """The running release, read from the package rather than a constant."""
@@ -77,6 +88,53 @@ def _agent_version() -> str:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def split_endpoint(endpoint: str) -> tuple[str, int, str]:
+    """mqtts://host:8883 or wss://host/path -> (host, port, path)."""
+    scheme, _, rest = endpoint.partition("://") if "://" in endpoint else ("mqtt", "", endpoint)
+    hostport, slash, path = rest.partition("/")
+    host, _, port = hostport.partition(":")
+    default = {"mqtts": 8883, "wss": 443, "ws": 80}.get(scheme, 1883)
+    return host, int(port or default), (slash + path) or "/"
+
+
+def fallback_endpoint(config: EdgeConfig, direct: str) -> str | None:
+    """
+    The broker over port 443, or None when there is no fallback.
+
+    Only for a TLS broker (production): a LAN development broker on plain
+    1883 has no web front to fall back to. Derived from the portal address
+    the appliance enrolled with, so nothing new has to be configured;
+    appliances paired against the website address use the API host, the one
+    exempt from the website's browser checks (as the updater does).
+    """
+    configured = config.cloud.mqtt_fallback_url
+    if configured is not None:
+        return configured or None
+    if not direct.startswith("mqtts://"):
+        return None
+    base = config.cloud.enroll_url.split("/v1/edge/enroll")[0].rstrip("/")
+    base = re.sub(r"^https://(www\.)?automatt\.tech$", "https://api.automatt.tech", base)
+    if not base.startswith("https://"):
+        return None
+    return "wss://" + base[len("https://"):] + FALLBACK_PATH
+
+
+def probe_tls(host: str, port: int, timeout: float = 10.0) -> str | None:
+    """None when a TLS handshake with host:port succeeds, else why not."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host):
+                return None
+    except socket.timeout:
+        return f"port {port} timed out"
+    except ConnectionRefusedError:
+        return f"port {port} refused"
+    except ssl.SSLError as exc:
+        return f"TLS on port {port} failed ({exc.reason or exc})"
+    except OSError as exc:
+        return f"port {port}: {exc.strerror or exc}"
 
 
 class EdgeAgent:
@@ -94,6 +152,15 @@ class EdgeAgent:
         self.client: mqtt.Client | None = None
         self.broker_connected = False
         self.broker_reconnects = 0
+        # Which way the broker is reached ("direct" on its own port, or
+        # "fallback" over 443), since when, and why the direct way failed.
+        # Reported on every heartbeat so the staff Fleet page can show it.
+        self.transport = "direct"
+        self._transport_since = now_iso()
+        self._direct_error: str | None = None
+        self._down_since: float | None = time.monotonic()
+        self._broker_answered = False
+        self._last_direct_probe = time.monotonic()
         self._running = True
         self.property_name: str | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -112,15 +179,25 @@ class EdgeAgent:
     # --- broker ------------------------------------------------------------
 
     def _connect_broker(self) -> None:
+        endpoint = self.identity.mqtt_endpoint
+        if self.transport == "fallback":
+            endpoint = fallback_endpoint(self.config, endpoint) or endpoint
+        websocket = endpoint.startswith(("wss://", "ws://"))
+        host, port, path = split_endpoint(endpoint)
+
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=self.identity.edge_id,
             clean_session=True,
+            transport="websockets" if websocket else "tcp",
         )
         client.username_pw_set(self.identity.mqtt_username, self.identity.mqtt_password)
+        if websocket:
+            # Named, like every other request the agent makes: Cloudflare
+            # refuses clients that do not say what they are.
+            client.ws_set_options(path=path, headers={"User-Agent": f"AutoMatt-Edge/{_agent_version()}"})
 
-        endpoint = self.identity.mqtt_endpoint
-        use_tls = endpoint.startswith("mqtts://")
+        use_tls = endpoint.startswith(("mqtts://", "wss://"))
         if use_tls:
             client.tls_set(
                 ca_certs=self.config.cloud.tls_ca_file,
@@ -150,7 +227,6 @@ class EdgeAgent:
         client.on_disconnect = self._on_broker_disconnect
         client.on_message = self._on_broker_message
 
-        host, port = self._parse_endpoint(endpoint)
         # Paho reconnects on its own with backoff; the agent keeps observing
         # and queueing throughout, which is the whole point of the outbox.
         client.reconnect_delay_set(min_delay=1, max_delay=120)
@@ -158,19 +234,79 @@ class EdgeAgent:
         client.loop_start()
         self.client = client
 
-    @staticmethod
-    def _parse_endpoint(endpoint: str) -> tuple[str, int]:
-        rest = endpoint.split("://", 1)[1] if "://" in endpoint else endpoint
-        host, _, port = rest.partition(":")
-        default = 8883 if endpoint.startswith("mqtts://") else 1883
-        return host, int(port or default)
+    async def _use_transport(self, transport: str) -> None:
+        """Drops the current broker connection and connects the other way."""
+        old = self.client
+        self.client = None
+        self.broker_connected = False
+        if old is not None:
+            # Silenced first, so its last callbacks cannot mark the new
+            # connection down. A clean disconnect: no Last Will, no "offline".
+            old.on_connect = old.on_disconnect = old.on_message = None
+            await asyncio.to_thread(_close_client, old)
+        self.transport = transport
+        self._transport_since = now_iso()
+        self._down_since = time.monotonic()
+        self._broker_answered = False
+        self._connect_broker()
+
+    async def _check_link(self) -> None:
+        """Moves to port 443 when 8883 is unreachable, and back when it works."""
+        direct = self.identity.mqtt_endpoint
+        if not fallback_endpoint(self.config, direct):
+            return
+        host, port, _ = split_endpoint(direct)
+        now = time.monotonic()
+
+        if self.broker_connected:
+            if self.transport == "fallback" and now - self._last_direct_probe >= DIRECT_RETRY_SECONDS:
+                self._last_direct_probe = now
+                error = await asyncio.to_thread(probe_tls, host, port)
+                if error is None:
+                    log.info("port %d answers again; moving back to the direct connection", port)
+                    await self._use_transport("direct")
+                else:
+                    self._direct_error = error
+            return
+
+        if self._broker_answered or self._down_since is None:
+            return
+        if now - self._down_since < FALLBACK_AFTER_SECONDS:
+            return
+        if self.transport == "direct":
+            self._direct_error = await asyncio.to_thread(probe_tls, host, port) or "no answer from the broker"
+            log.warning("no broker connection for %ds (%s); trying port 443", FALLBACK_AFTER_SECONDS, self._direct_error)
+            self._last_direct_probe = now
+            await self._use_transport("fallback")
+        else:
+            # Neither way works (most likely no internet at all): keep
+            # alternating, so whichever comes back first is used.
+            log.warning("no broker connection over port 443 either; trying the direct connection again")
+            await self._use_transport("direct")
+
+    def _link_report(self) -> dict:
+        direct = self.identity.mqtt_endpoint
+        endpoint = fallback_endpoint(self.config, direct) if self.transport == "fallback" else direct
+        report: dict[str, Any] = {
+            "transport": self.transport,
+            "port": split_endpoint(endpoint or direct)[1],
+            "since": self._transport_since,
+        }
+        if self.transport == "fallback" and self._direct_error:
+            report["direct_error"] = self._direct_error[:200]
+        return report
 
     def _on_broker_connect(self, client, _userdata, _flags, reason_code, _properties=None):
         if reason_code != 0:
+            # The broker answered, so the network is fine; a refusal is about
+            # credentials, and switching ports would not change it.
+            self._broker_answered = True
             log.error("broker refused the connection: %s", reason_code)
             return
         self.broker_connected = True
-        log.info("connected to broker")
+        self._down_since = None
+        self._broker_answered = False
+        log.info("connected to broker on port %d (%s)", self._link_report()["port"], self.transport)
         client.subscribe(self._topic("command", "#"), qos=1)
         client.subscribe(self._topic("config", "manifest"), qos=1)
         client.subscribe(self._topic("config", "provisioning"), qos=1)
@@ -197,6 +333,8 @@ class EdgeAgent:
     def _on_broker_disconnect(self, _client, _userdata, _flags, reason_code, _properties=None):
         self.broker_connected = False
         self.broker_reconnects += 1
+        if self._down_since is None:
+            self._down_since = time.monotonic()
         log.warning("broker disconnected (%s); buffering locally", reason_code)
 
     def _on_broker_message(self, _client, _userdata, message):
@@ -277,6 +415,8 @@ class EdgeAgent:
             "ha_connected": self.ha.connected,
             "ha_version": self.ha.ha_version,
             "broker_reconnects": self.broker_reconnects,
+            "link": self._link_report(),
+            "platform": "haos-addon" if haos.in_addon() else "linux",
             "queue_depth": self.store.depth(),
             "hardware_fingerprint": self._fingerprint,
             "remote": self._remote_state(),
@@ -1134,6 +1274,7 @@ class EdgeAgent:
             self._heartbeat_loop(),
             self._drain_loop(),
             self._maintenance_loop(),
+            self._link_loop(),
         )
 
     async def _ha_supervisor(self) -> None:
@@ -1179,6 +1320,14 @@ class EdgeAgent:
                 log.error("drain failed: %s", exc)
             await asyncio.sleep(1.0)
 
+    async def _link_loop(self) -> None:
+        while self._running:
+            await asyncio.sleep(15)
+            try:
+                await self._check_link()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("connection check failed: %s", exc)
+
     async def _maintenance_loop(self) -> None:
         while self._running:
             await asyncio.sleep(300)
@@ -1212,6 +1361,14 @@ class EdgeAgent:
             self.client.disconnect()
         await self.ha.close()
         self.store.close()
+
+
+def _close_client(client: mqtt.Client) -> None:
+    try:
+        client.disconnect()
+    except Exception:  # noqa: BLE001 - already gone is fine
+        pass
+    client.loop_stop()
 
 
 def _entity_json(entity) -> dict:

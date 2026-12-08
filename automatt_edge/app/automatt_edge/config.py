@@ -56,6 +56,9 @@ class CloudConfig:
     enroll_url: str = "https://api.automatt.tech/v1/edge/enroll"
     mqtt_url: str = ""
     tls_ca_file: str | None = None
+    # The broker over port 443, for networks that block 8883. None derives it
+    # from enroll_url (agent.fallback_endpoint); an empty string turns it off.
+    mqtt_fallback_url: str | None = None
 
 
 @dataclass(slots=True)
@@ -158,6 +161,7 @@ class EdgeConfig:
                 enroll_url=cloud.get("enroll_url", CloudConfig.enroll_url),
                 mqtt_url=cloud.get("mqtt_url", ""),
                 tls_ca_file=cloud.get("tls_ca_file"),
+                mqtt_fallback_url=cloud.get("mqtt_fallback_url"),
             ),
             heartbeat_interval_seconds=int(raw.get("heartbeat_interval_seconds", 30)),
             queue_max_events=int(raw.get("queue_max_events", 50_000)),

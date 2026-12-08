@@ -16,4 +16,4 @@ Module boundaries mirror SDR §20:
     haos        what differs when running as a Home Assistant OS add-on
 """
 
-__version__ = "0.3.4"
+__version__ = "0.3.5"

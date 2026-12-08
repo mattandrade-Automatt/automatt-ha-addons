@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+
+- Reaches the portal over port 443 when the network blocks the broker's
+  port 8883 (some building and hotel Wi-Fi), and moves back once 8883 works.
+- Tells the portal which way it is connected, shown to AutoMatt staff.
+
 ## 0.3.4
 
 - Same agent as the Ubuntu appliance 0.3.4: Home Assistant automations shown
