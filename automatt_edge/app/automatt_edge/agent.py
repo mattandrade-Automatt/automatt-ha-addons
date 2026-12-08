@@ -32,7 +32,7 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 
-from . import diagnostics, haos
+from . import automations, diagnostics, haos
 from .bootstrap import ensure_identity
 from .config import EdgeConfig, EdgeIdentity
 from .ha_adapter import HomeAssistantAdapter
@@ -49,9 +49,20 @@ log = logging.getLogger("automatt.edge")
 
 SCHEMA_VERSION = 1
 
-# Six hours. Frequent enough that a fix reaches a fleet the same day,
-# infrequent enough that a thousand appliances are not a load problem.
-UPDATE_CHECK_SECONDS = 6 * 60 * 60
+# Updates are installed by a separate root-owned service, not by this process
+# (see updater.py): the agent asks for one by writing UPDATE_REQUEST, the
+# service reports back in UPDATE_RESULT, and RUNNING tells it the new release
+# came up and reached the cloud. All three live in the data directory, the one
+# place both can write.
+UPDATER_SCRIPT = "/usr/lib/automatt/automatt_update.py"
+UPDATE_REQUEST = "update-request.json"
+UPDATE_RESULT = "update-result.json"
+RUNNING = "running.json"
+# Support actions that need root go through the same updater service (see
+# updater.py, "Support actions"): the request names the action, the result
+# comes back in TASK_RESULT, and REMOTE_STATE says whether remote access is on.
+TASK_RESULT = "task-result.json"
+REMOTE_STATE = "remote.json"
 
 # Capabilities whose events must overtake a backlog when a link recovers.
 CRITICAL_CAPABILITIES = {"leak", "smoke_co", "access", "contact"}
@@ -87,6 +98,10 @@ class EdgeAgent:
         self.property_name: str | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started_at = time.monotonic()
+        # Home Assistant automations: configurations cached by entity, and the
+        # pending report, so a burst of changes sends one report, not twenty.
+        self._automation_configs: dict[str, dict | None] = {}
+        self._automation_report: asyncio.TimerHandle | None = None
 
     # --- topics ------------------------------------------------------------
 
@@ -161,6 +176,7 @@ class EdgeAgent:
         client.subscribe(self._topic("config", "provisioning"), qos=1)
         client.subscribe(self._topic("config", "maintenance"), qos=1)
         client.subscribe(self._topic("config", "camera"), qos=1)
+        client.subscribe(self._topic("config", "automation"), qos=1)
 
         # Hand the startup heartbeat to the event loop rather than sending it
         # here. This callback runs on paho's thread, and the heartbeat reads
@@ -168,6 +184,7 @@ class EdgeAgent:
         # thread that built it. Calling it inline raised ProgrammingError and
         # killed paho's network thread, so the appliance paired, connected,
         # and then never announced itself.
+        self._mark_running()
         if self._loop:
             self._loop.call_soon_threadsafe(self._publish_heartbeat, "startup")
             # Back from an outage: the cloud marked our readings stale while we
@@ -203,6 +220,8 @@ class EdgeAgent:
             asyncio.run_coroutine_threadsafe(self._handle_maintenance(payload), self._loop)
         elif message.topic.endswith("/config/camera"):
             asyncio.run_coroutine_threadsafe(self._handle_camera(payload), self._loop)
+        elif message.topic.endswith("/config/automation"):
+            asyncio.run_coroutine_threadsafe(self._handle_automation(payload), self._loop)
 
     # --- outbound ----------------------------------------------------------
 
@@ -252,11 +271,15 @@ class EdgeAgent:
             "reason": reason,
             "observed_at": now_iso(),
             "agent_version": _agent_version(),
+            # Lets the cloud push updates only to appliances that can install
+            # them: not add-ons, and not ones installed before the updater.
+            "self_update": self._can_self_update(),
             "ha_connected": self.ha.connected,
             "ha_version": self.ha.ha_version,
             "broker_reconnects": self.broker_reconnects,
             "queue_depth": self.store.depth(),
             "hardware_fingerprint": self._fingerprint,
+            "remote": self._remote_state(),
             "host": self._host_metrics(),
         }
         # Omit rather than send null. The contract marks these optional, and
@@ -408,6 +431,122 @@ class EdgeAgent:
             if publish:
                 await self._on_ha_state(state["entity_id"], state, force=True)
 
+    # --- Home Assistant automations ---------------------------------------
+    #
+    # Written and run in Home Assistant. The portal lists them and can switch
+    # one on or off; nothing else about them is changed from here.
+
+    async def _handle_automation(self, message: dict) -> None:
+        request_id = message.get("request_id")
+        entity_id = str(message.get("entity_id") or "")
+        enabled = message.get("enabled")
+        if not request_id or not isinstance(enabled, bool):
+            return
+        expires_at = message.get("expires_at")
+        if expires_at:
+            try:
+                if datetime.fromisoformat(expires_at) < datetime.now(timezone.utc):
+                    log.info("ignoring expired automation request %s", request_id)
+                    return
+            except ValueError:
+                pass
+        # Only automations: this channel must never become a way to call any
+        # service on any entity in the house.
+        if not automations.is_automation(entity_id):
+            await self._publish_automations(request_id=request_id, entity_id=entity_id,
+                                            result="failed", error="not an automation")
+            return
+        if not self.ha.connected:
+            await self._publish_automations(request_id=request_id, entity_id=entity_id,
+                                            result="failed", error="Home Assistant is not connected")
+            return
+
+        log.info("turning automation %s %s", entity_id, "on" if enabled else "off")
+        error: str | None = None
+        try:
+            accepted = await self.ha.call_service(
+                automations.DOMAIN, "turn_on" if enabled else "turn_off", entity_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            accepted, error = False, str(exc)[:300]
+        else:
+            if not accepted:
+                error = "Home Assistant refused the change"
+
+        if accepted:
+            # The report carries HA's own state afterwards, which is the
+            # confirmation; give it a moment to apply.
+            await asyncio.sleep(1.0)
+        await self._publish_automations(request_id=request_id, entity_id=entity_id,
+                                        result="ok" if accepted else "failed", error=error)
+
+    def _automations_changed(self) -> None:
+        """An automation was switched or ran: report soon, once per burst."""
+        if not self._loop:
+            return
+        if self._automation_report:
+            self._automation_report.cancel()
+        self._automation_report = self._loop.call_later(
+            5.0, lambda: asyncio.ensure_future(self._publish_automations())
+        )
+
+    async def _publish_automations(
+        self,
+        *,
+        refresh: bool = False,
+        request_id: str | None = None,
+        entity_id: str | None = None,
+        result: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """
+        Reports every automation in Home Assistant, complete each time.
+
+        Complete rather than a diff, so the portal never drifts: an automation
+        deleted in HA is simply absent from the next report. A report that
+        could not read the list says so (`complete: false`), and the portal
+        then keeps what it had instead of treating everything as deleted.
+        """
+        listed: list[dict] = []
+        complete = False
+        if self.ha.connected:
+            try:
+                states = [s for s in await self.ha.get_states() if automations.is_automation(s["entity_id"])]
+                if refresh:
+                    self._automation_configs.clear()
+                for state in states:
+                    entity = state["entity_id"]
+                    if entity not in self._automation_configs:
+                        try:
+                            self._automation_configs[entity] = await self.ha.automation_config(entity)
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug("no configuration for %s: %s", entity, exc)
+                            self._automation_configs[entity] = None
+                    listed.append(automations.summarize(state, self._automation_configs[entity]))
+                complete = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not list automations: %s", exc)
+                error = error or str(exc)[:300]
+        # Nothing to say: no list and no request waiting for an answer.
+        if not complete and not request_id:
+            return
+
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "property_id": self.identity.property_id,
+            "edge_id": self.identity.edge_id,
+            "observed_at": now_iso(),
+            "complete": complete,
+            "automations": listed,
+        }
+        if request_id:
+            payload["request_id"] = request_id
+            payload["entity_id"] = entity_id
+            payload["result"] = result
+        if error:
+            payload["error_message"] = error[:300]
+        self._enqueue(self._topic("event", "automations"), payload, PRIORITY_DIAGNOSTIC)
+
     # --- cameras -----------------------------------------------------------
 
     async def _handle_camera(self, message: dict) -> None:
@@ -471,7 +610,9 @@ class EdgeAgent:
     def _upload_snapshot(self, url: str, image: bytes) -> None:
         request = urllib.request.Request(
             url, data=image, method="POST",
-            headers={"content-type": "image/jpeg", "content-length": str(len(image))},
+            headers={"content-type": "image/jpeg", "content-length": str(len(image)),
+                     # Cloudflare refuses Python's default user agent (error 1010).
+                     "user-agent": f"AutoMatt-Edge/{_agent_version()}"},
         )
         with urllib.request.urlopen(request, timeout=30) as response:
             if response.status >= 300:
@@ -534,6 +675,12 @@ class EdgeAgent:
             "reconnect_ha": self._task_reconnect_ha,
             "update": self._task_update,
             "restart": self._task_restart,
+            "network_check": self._task_network_check,
+            "logs": self._task_root("logs"),
+            "reboot": self._task_root("reboot"),
+            "remote_open": self._task_root("remote_on"),
+            "remote_close": self._task_root("remote_off"),
+            "remote_status": self._task_root("remote_status"),
         }
         handler = handlers.get(action)
         if handler is None:
@@ -543,15 +690,19 @@ class EdgeAgent:
             return
 
         try:
-            await handler(message)
+            output = await handler(message)
         except Exception as exc:  # noqa: BLE001
             # Reporting the failure IS the feature. A maintenance action that
             # fails silently leaves somebody driving to the property to find
             # out why nothing happened.
             log.exception("maintenance task %s (%s) failed", task_id, action)
-            self._publish_diagnostics(task_id=task_id, result="failed", error_message=str(exc)[:500])
+            self._publish_diagnostics(task_id=task_id, result="failed", error_message=str(exc)[:500],
+                                      report={"kind": action, "data": {}})
         else:
-            self._publish_diagnostics(task_id=task_id, result="ok")
+            self._publish_diagnostics(
+                task_id=task_id, result="ok",
+                report={"kind": action, "data": output} if isinstance(output, dict) else None,
+            )
 
     async def _task_diagnostics(self, _message: dict) -> None:
         """Report only. The caller publishes the report either way."""
@@ -562,6 +713,7 @@ class EdgeAgent:
             raise RuntimeError("Home Assistant is not connected")
         await self._prime_states(publish=True)
         await self.publish_discovery()
+        await self._publish_automations(refresh=True)
 
     async def _task_reconnect_ha(self, _message: dict) -> None:
         # Closing is enough: the supervisor reconnects with backoff, reprimes
@@ -570,18 +722,153 @@ class EdgeAgent:
         log.info("dropped the Home Assistant connection; the supervisor will reconnect")
 
     async def _task_update(self, message: dict) -> None:
+        """
+        Hands the update to the root-owned updater service.
+
+        This process cannot install anything itself, on purpose: it runs
+        unprivileged in a read-only sandbox, so even a compromised agent cannot
+        replace its own code. It can only ASK. The updater fetches the release
+        from the address in its own configuration (not from this message),
+        verifies the signature, installs, restarts this service and rolls back
+        if the new release does not come up. Its report arrives as diagnostics
+        once it is done (_report_update_result).
+        """
         if not self.config.self_update:
             raise RuntimeError("this appliance is a Home Assistant add-on; update it from the add-on store")
-        manifest_url = message.get("manifest_url") or self._manifest_url()
-        if not manifest_url:
-            raise RuntimeError("no release manifest URL configured")
-        version = await asyncio.to_thread(self._run_update, manifest_url)
-        if version:
-            log.info("updated to %s; restarting to run it", version)
-            # The new code is on disk and `current` points at it, but this
-            # process is still the old one. Exit cleanly and let systemd start
-            # the new release.
-            await self._restart_process(delay=2.0)
+        if not self._can_self_update():
+            raise RuntimeError("this appliance has no updater installed; reinstall it once to enable updates")
+        request = self.config.root / "data" / UPDATE_REQUEST
+        temporary = request.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps({"task_id": message.get("task_id"), "requested_at": now_iso()}),
+            encoding="utf-8",
+        )
+        # Atomic, so the updater never reads a half-written request.
+        os.replace(temporary, request)
+        log.info("update requested; the updater service takes it from here")
+
+    def _can_self_update(self) -> bool:
+        """True when the root updater is installed and this is not an add-on."""
+        return self.config.self_update and os.path.exists(UPDATER_SCRIPT)
+
+    def _mark_running(self) -> None:
+        """
+        Tells the updater this release is up AND connected to the cloud.
+
+        A process that merely starts is not a working update: one that cannot
+        reach the broker leaves the property dark just the same. The updater
+        waits for this before keeping a new release, and rolls back without it.
+        """
+        try:
+            path = self.config.root / "data" / RUNNING
+            path.write_text(json.dumps({"version": _agent_version(), "at": time.time()}), encoding="utf-8")
+        except OSError as exc:
+            log.warning("could not record that this release is running: %s", exc)
+
+    def _report_update_result(self) -> None:
+        """Forwards the updater's last report to the portal, once."""
+        path = self.config.root / "data" / UPDATE_RESULT
+        if not (self.broker_connected and path.exists()):
+            return
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            report = {"result": "failed", "error": "the updater left an unreadable report"}
+        ok = report.get("result") == "ok"
+        self._publish_diagnostics(
+            task_id=report.get("task_id") or None,
+            result="ok" if ok else "failed",
+            error_message=None if ok else str(report.get("error") or "update failed"),
+        )
+        log.info("update report: %s", report.get("message") or report.get("error") or report.get("result"))
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    def _task_root(self, action: str):
+        """
+        A support action that needs root, run by the updater service.
+
+        The request carries only the action and a few validated values; the
+        updater decides what they mean (updater.py, SUPPORT_ACTIONS).
+        """
+
+        async def run(message: dict) -> dict:
+            if not self._can_self_update():
+                raise RuntimeError("this appliance has no updater installed; reinstall it once to enable support tools")
+            params = message.get("params") or {}
+            request: dict[str, Any] = {"action": action, "task_id": message.get("task_id"), "requested_at": now_iso()}
+            for key in ("lines", "minutes", "auth_key", "hostname"):
+                if key in params:
+                    request[key] = params[key]
+            data = self.config.root / "data"
+            result_path = data / TASK_RESULT
+            try:
+                result_path.unlink()
+            except OSError:
+                pass
+            temporary = data / (UPDATE_REQUEST + ".tmp")
+            temporary.write_text(json.dumps(request), encoding="utf-8")
+            os.replace(temporary, data / UPDATE_REQUEST)
+
+            # Installing the remote-access client the first time takes a while.
+            deadline = time.monotonic() + (600 if action == "remote_on" else 120)
+            while time.monotonic() < deadline:
+                await asyncio.sleep(1.0)
+                try:
+                    report = json.loads(result_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if report.get("task_id") != message.get("task_id"):
+                    continue
+                try:
+                    result_path.unlink()
+                except OSError:
+                    pass
+                if action.startswith("remote_"):
+                    # Tell the portal at once rather than at the next heartbeat.
+                    self._publish_heartbeat()
+                if report.get("result") != "ok":
+                    raise RuntimeError(str(report.get("error") or f"{action} failed"))
+                return report.get("output") or {}
+            raise RuntimeError(f"{action} did not finish in time")
+
+        return run
+
+    def _remote_state(self) -> dict | None:
+        """Remote access as the updater last left it, for the heartbeat."""
+        try:
+            state = json.loads((self.config.root / "data" / REMOTE_STATE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        report: dict[str, Any] = {"state": str(state.get("state") or "off")}
+        if state.get("ip"):
+            report["ip"] = str(state["ip"])
+        if state.get("until"):
+            until = float(state["until"])
+            if until < time.time() and report["state"] != "off":
+                # The close timer runs as its own unit; trust the clock if the
+                # report from it has not been read yet.
+                report["state"] = "off"
+            else:
+                report["until"] = datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds")
+        return report
+
+    async def _task_network_check(self, _message: dict) -> dict:
+        """What an installer would check with a laptop: addresses, names, and who answers."""
+        return await asyncio.to_thread(
+            diagnostics.network_check,
+            {
+                "broker": self.identity.mqtt_endpoint,
+                "home_assistant": self.config.home_assistant.url,
+                "portal": self.config.cloud.enroll_url,
+            },
+        ) | {
+            "broker_connected": self.broker_connected,
+            "ha_connected": self.ha.connected,
+            "ha_version": self.ha.ha_version,
+        }
 
     async def _task_restart(self, _message: dict) -> None:
         await self._restart_process(delay=1.0)
@@ -608,69 +895,13 @@ class EdgeAgent:
 
         asyncio.ensure_future(stop())
 
-    def _manifest_url(self) -> str | None:
-        """Derives the release feed from the enrollment URL."""
-        enroll = self.config.cloud.enroll_url
-        if not enroll:
-            return None
-        base = enroll.split("/v1/edge/enroll")[0]
-        return base + "/v1/edge/releases/latest"
-
-    def _run_update(self, manifest_url: str) -> str | None:
-        # Imported here so a missing "cryptography" breaks updates only, never
-        # startup. An appliance that cannot verify a release has to keep
-        # running the one it has (SEC-007).
-        from .updater import Updater
-
-        updater = Updater(
-            root=self.config.root,
-            public_key_path=self.config.root / "edge" / "config" / "release.pub",
-            current_version=_agent_version(),
-        )
-        return updater.update(manifest_url)
-
-    async def _update_loop(self) -> None:
-        """
-        Checks for a signed release on a schedule.
-
-        This is what makes "never touch the appliance again" true rather than
-        aspirational: in the normal case an update happens with nobody doing
-        anything at all. The portal pushing an update task is the exception,
-        for a fix that cannot wait for the next check.
-
-        A portal that publishes no manifest makes this a no-op, so the loop is
-        safe to run long before there is a release channel to feed it.
-        """
-        # Staggered so a fleet that all booted after the same power cut does
-        # not check in lockstep.
-        await asyncio.sleep(300 + (hash(self.identity.edge_id) % 600))
-        while self._running:
-            if self.config.self_update and self._auto_update_enabled():
-                manifest_url = self._manifest_url()
-                if manifest_url:
-                    try:
-                        version = await asyncio.to_thread(self._run_update, manifest_url)
-                        if version:
-                            log.info("auto-updated to %s; restarting", version)
-                            await self._restart_process(delay=2.0)
-                            return
-                    except Exception as exc:  # noqa: BLE001
-                        # Never fatal. The appliance keeps the release it has
-                        # and the failure surfaces in the next diagnostics.
-                        log.warning("automatic update check failed: %s", exc)
-            await asyncio.sleep(UPDATE_CHECK_SECONDS)
-
-    def _auto_update_enabled(self) -> bool:
-        # Opt-out rather than opt-in: an appliance nobody visits must not sit
-        # on old code because nobody remembered to switch updates on.
-        return os.environ.get("AUTOMATT_AUTO_UPDATE", "1") not in ("0", "false", "no")
-
     def _publish_diagnostics(
         self,
         *,
         task_id: str | None = None,
         result: str | None = None,
         error_message: str | None = None,
+        report: dict | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -697,6 +928,8 @@ class EdgeAgent:
             payload["result"] = result
         if error_message:
             payload["error_message"] = error_message[:500]
+        if report:
+            payload["report"] = report
 
         os_name = diagnostics.os_release()
         if os_name:
@@ -817,6 +1050,10 @@ class EdgeAgent:
     # --- state pipeline ----------------------------------------------------
 
     async def _on_ha_state(self, entity_id: str, state: dict, force: bool = False) -> None:
+        if automations.is_automation(entity_id):
+            # Switched on or off, or just ran (last_triggered changed).
+            self._automations_changed()
+            return
         try:
             results = self.mapping.on_state_change(entity_id, state, force=force)
         except Exception as exc:  # noqa: BLE001
@@ -897,7 +1134,6 @@ class EdgeAgent:
             self._heartbeat_loop(),
             self._drain_loop(),
             self._maintenance_loop(),
-            self._update_loop(),
         )
 
     async def _ha_supervisor(self) -> None:
@@ -917,6 +1153,7 @@ class EdgeAgent:
                     await self.ha.subscribe_state_changes(self._on_ha_state)
                     await self._prime_states(publish=True)
                     await self.publish_discovery()
+                    await self._publish_automations(refresh=True)
                     delay = 1.0
                 await asyncio.sleep(5)
             except asyncio.CancelledError:
@@ -929,6 +1166,9 @@ class EdgeAgent:
     async def _heartbeat_loop(self) -> None:
         while self._running:
             self._publish_heartbeat()
+            # An update that found nothing to install does not restart us, so
+            # its report is picked up here rather than only at startup.
+            self._report_update_result()
             await asyncio.sleep(self.config.heartbeat_interval_seconds)
 
     async def _drain_loop(self) -> None:

@@ -140,9 +140,11 @@ class EdgeConfig:
 
         # The HA token may be supplied by file rather than inline, so it can be
         # kept out of a config file that an operator might paste into a ticket.
+        # A missing file is the normal case when the token comes from the
+        # portal instead, not a reason to refuse to start.
         token = ha.get("token", "")
         token_file = ha.get("token_file")
-        if token_file:
+        if token_file and Path(token_file).exists():
             token = Path(token_file).read_text(encoding="utf-8").strip()
 
         return cls(

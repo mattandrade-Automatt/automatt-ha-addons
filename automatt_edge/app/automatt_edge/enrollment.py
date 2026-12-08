@@ -93,7 +93,8 @@ def enroll(config: EdgeConfig, code: str, timeout: int = 30) -> EdgeIdentity:
     request = urllib.request.Request(
         config.cloud.enroll_url,
         data=body,
-        headers={"content-type": "application/json"},
+        # A user agent of our own: Cloudflare refuses Python's default (error 1010).
+        headers={"content-type": "application/json", "user-agent": "AutoMatt-Edge"},
         method="POST",
     )
 

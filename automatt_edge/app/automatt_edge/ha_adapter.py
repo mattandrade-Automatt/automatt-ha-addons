@@ -275,6 +275,20 @@ class HomeAssistantAdapter:
 
         return devices, orphans
 
+    async def automation_config(self, entity_id: str) -> dict | None:
+        """
+        An automation's configuration (triggers, conditions, actions).
+
+        None when HA has none to give: an automation that failed to load, or
+        one whose definition HA does not expose. The portal then shows the
+        automation without explaining it, which is still useful.
+        """
+        result = await self._send({"type": "automation/config", "entity_id": entity_id})
+        if not result.get("success"):
+            return None
+        config = (result.get("result") or {}).get("config")
+        return config if isinstance(config, dict) else None
+
     async def call_service(
         self, domain: str, service: str, entity_id: str, data: dict | None = None
     ) -> bool:

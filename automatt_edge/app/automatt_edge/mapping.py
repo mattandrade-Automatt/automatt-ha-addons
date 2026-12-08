@@ -152,7 +152,10 @@ class MappingEngine:
 
         if not state:
             return None
-        state.setdefault("available", True)
+        # Home Assistant's "unavailable" and "unknown" arrive here as None.
+        # A device with no value at all is not available, whatever its last
+        # reading was: saying otherwise lets the cloud read silence as "closed".
+        state.setdefault("available", any(value is not None for value in state.values()))
         return state
 
     def mapping_for_entity(self, entity_id: str) -> Mapping | None:
