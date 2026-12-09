@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2
+
+- The AutoMatt Support login works every time remote support opens, not just
+  the first: it is now created when support opens and deleted when it
+  closes. (Home Assistant lets only its owner change another user's
+  password, and the add-on is not the owner.)
+
 ## 0.4.1
 
 - Remote support reaches the Home Assistant screen when Home Assistant listens

@@ -29,9 +29,9 @@ Nothing else on your network is reachable, and opening and closing appear in
 your activity log in the portal.
 
 Staff sign in as a separate user named **AutoMatt Support**, never as you.
-That user is switched on with a new password when support opens, and
-switched off with a password nobody knows when it closes. You will see it
-under **Settings → People**; please leave it in place.
+It is created with a new password when support opens and deleted when it
+closes, so you will see it under **Settings → People** only while support is
+open.
 
 Remote support closes by itself when its time is up, and is always closed
 after the add-on or the machine restarts.
