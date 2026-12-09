@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- Automations: the portal can show why recent runs of an automation did or
+  did not go through (which condition was false, or the error), and read,
+  edit, create, delete and restore automations kept in Home Assistant's
+  editor. Home Assistant validates every change here before it is saved.
+- Remote support for AutoMatt staff, on request and for a limited time:
+  the add-on joins AutoMatt's own support network and lets staff reach this
+  Home Assistant's screen (and SSH, if the SSH add-on is installed), never
+  the network behind it. It closes on its own and never survives a restart.
+- While remote support is open, staff sign in to Home Assistant as their own
+  "AutoMatt Support" user, which works only during that window.
+
 ## 0.3.5
 
 - Reaches the portal over port 443 when the network blocks the broker's

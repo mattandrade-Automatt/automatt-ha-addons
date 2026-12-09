@@ -34,7 +34,8 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 
-from . import automations, diagnostics, haos
+from . import automations, diagnostics, haos, support_login
+from .haos_remote import HaosRemote
 from .bootstrap import ensure_identity
 from .config import EdgeConfig, EdgeIdentity
 from .ha_adapter import HomeAssistantAdapter
@@ -65,6 +66,12 @@ RUNNING = "running.json"
 # comes back in TASK_RESULT, and REMOTE_STATE says whether remote access is on.
 TASK_RESULT = "task-result.json"
 REMOTE_STATE = "remote.json"
+
+# What this agent can do beyond the basics, announced on every heartbeat so
+# the portal offers only what the appliance will carry out (an older agent
+# silently ignores requests it does not know). Remote access and the support
+# login need the updater on Ubuntu; an add-on runs them itself.
+FEATURES = ("automation_edit", "automation_traces", "ha_login", "remote")
 
 # Capabilities whose events must overtake a backlog when a link recovers.
 CRITICAL_CAPABILITIES = {"leak", "smoke_co", "access", "contact"}
@@ -169,6 +176,9 @@ class EdgeAgent:
         # pending report, so a burst of changes sends one report, not twenty.
         self._automation_configs: dict[str, dict | None] = {}
         self._automation_report: asyncio.TimerHandle | None = None
+        # Remote access on a Home Assistant OS add-on runs in this process
+        # (haos_remote.py); on Ubuntu the root updater runs it.
+        self.haos_remote = HaosRemote() if haos.in_addon() else None
 
     # --- topics ------------------------------------------------------------
 
@@ -419,7 +429,8 @@ class EdgeAgent:
             "platform": "haos-addon" if haos.in_addon() else "linux",
             "queue_depth": self.store.depth(),
             "hardware_fingerprint": self._fingerprint,
-            "remote": self._remote_state(),
+            "remote": self.haos_remote.state() if self.haos_remote else self._remote_state(),
+            "features": self._features(),
             "host": self._host_metrics(),
         }
         # Omit rather than send null. The contract marks these optional, and
@@ -573,14 +584,13 @@ class EdgeAgent:
 
     # --- Home Assistant automations ---------------------------------------
     #
-    # Written and run in Home Assistant. The portal lists them and can switch
-    # one on or off; nothing else about them is changed from here.
+    # Written and run in Home Assistant. The portal lists them and switches
+    # them on or off; for editor automations it also reads recent runs and
+    # reads, saves and deletes them through HA's own config API (ADR-0019).
 
     async def _handle_automation(self, message: dict) -> None:
         request_id = message.get("request_id")
-        entity_id = str(message.get("entity_id") or "")
-        enabled = message.get("enabled")
-        if not request_id or not isinstance(enabled, bool):
+        if not request_id:
             return
         expires_at = message.get("expires_at")
         if expires_at:
@@ -590,6 +600,13 @@ class EdgeAgent:
                     return
             except ValueError:
                 pass
+        if message.get("op"):
+            await self._automation_operation(message)
+            return
+        entity_id = str(message.get("entity_id") or "")
+        enabled = message.get("enabled")
+        if not isinstance(enabled, bool):
+            return
         # Only automations: this channel must never become a way to call any
         # service on any entity in the house.
         if not automations.is_automation(entity_id):
@@ -619,6 +636,114 @@ class EdgeAgent:
             await asyncio.sleep(1.0)
         await self._publish_automations(request_id=request_id, entity_id=entity_id,
                                         result="ok" if accepted else "failed", error=error)
+
+    async def _automation_operation(self, message: dict) -> None:
+        """
+        Reads why an automation did or did not run, or reads, saves or
+        deletes one (ADR-0019). Every answer goes back on
+        event/automation_result, failures included, so the portal never waits
+        on silence.
+
+        Saving and deleting go only through HA's config API, which validates
+        and writes the one automation; the previous configuration travels back
+        with the answer so the portal can offer to restore it.
+        """
+        op = str(message.get("op"))
+        request_id = str(message["request_id"])
+        entity_id = str(message.get("entity_id") or "") or None
+        config_id = str(message.get("config_id") or "") or None
+        answer: dict[str, Any] = {"op": op}
+        if entity_id:
+            answer["entity_id"] = entity_id
+        if config_id:
+            answer["config_id"] = config_id
+
+        def fail(error: str, result: str = "failed") -> None:
+            self._publish_automation_result(request_id, {**answer, "result": result, "error_message": error[:300]})
+
+        if op not in ("traces", "get", "save", "delete"):
+            fail(f"unknown operation: {op}", "unsupported")
+            return
+        if entity_id and not automations.is_automation(entity_id):
+            fail("not an automation")
+            return
+        if not config_id:
+            fail("this automation is not stored in Home Assistant's editor, so it cannot be read or changed here")
+            return
+        if not automations.CONFIG_ID.match(config_id):
+            fail("invalid automation id")
+            return
+        if not self.ha.connected:
+            fail("Home Assistant is not connected")
+            return
+
+        log.info("automation %s %s (%s)", op, config_id, request_id)
+        try:
+            if op == "traces":
+                config = await self.ha.automation_config_by_id(config_id)
+                traces = await self.ha.automation_traces(config_id)
+                answer["traces"] = automations.summarize_traces(traces, config)
+            elif op == "get":
+                config = await self.ha.automation_config_by_id(config_id)
+                if config is None:
+                    fail("Home Assistant has no automation with this id")
+                    return
+                answer["config"] = config
+            elif op == "save":
+                config = message.get("config")
+                problem = automations.check_config(config)
+                if problem:
+                    fail(problem, "invalid")
+                    return
+                verdict = await self.ha.validate_automation(
+                    automations.validation_sections(config, self.ha.version_at_least(2024, 10))
+                )
+                errors = automations.validation_errors(verdict)
+                if errors:
+                    fail("; ".join(errors), "invalid")
+                    return
+                previous = await self.ha.automation_config_by_id(config_id)
+                try:
+                    await self.ha.save_automation(config_id, config)
+                except RuntimeError as exc:
+                    fail(str(exc), "invalid")
+                    return
+                answer["previous"] = previous
+                answer["entity_id"] = await self._automation_entity(config_id) or entity_id
+            elif op == "delete":
+                previous = await self.ha.automation_config_by_id(config_id)
+                await self.ha.delete_automation(config_id)
+                answer["previous"] = previous
+        except Exception as exc:  # noqa: BLE001
+            log.warning("automation %s %s failed: %s", op, config_id, exc)
+            fail(str(exc))
+            return
+
+        self._publish_automation_result(request_id, {**answer, "result": "ok"})
+        if op in ("save", "delete"):
+            # Refresh the list with HA's own view of the change.
+            await self._publish_automations(refresh=True)
+
+    async def _automation_entity(self, config_id: str) -> str | None:
+        """The entity HA gave an automation saved under `config_id`, once it has loaded."""
+        for _ in range(10):
+            for state in await self.ha.get_states():
+                attributes = state.get("attributes") or {}
+                if automations.is_automation(state["entity_id"]) and attributes.get("id") == config_id:
+                    return state["entity_id"]
+            await asyncio.sleep(0.5)
+        return None
+
+    def _publish_automation_result(self, request_id: str, body: dict) -> None:
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "property_id": self.identity.property_id,
+            "edge_id": self.identity.edge_id,
+            "observed_at": now_iso(),
+            "request_id": request_id,
+            **{key: value for key, value in body.items() if value is not None},
+        }
+        self._enqueue(self._topic("event", "automation_result"), payload, PRIORITY_DIAGNOSTIC)
 
     def _automations_changed(self) -> None:
         """An automation was switched or ran: report soon, once per burst."""
@@ -818,9 +943,9 @@ class EdgeAgent:
             "network_check": self._task_network_check,
             "logs": self._task_root("logs"),
             "reboot": self._task_root("reboot"),
-            "remote_open": self._task_root("remote_on"),
-            "remote_close": self._task_root("remote_off"),
-            "remote_status": self._task_root("remote_status"),
+            "remote_open": self._task_remote_open,
+            "remote_close": self._task_remote_close,
+            "remote_status": self._task_remote_status,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -975,6 +1100,79 @@ class EdgeAgent:
             raise RuntimeError(f"{action} did not finish in time")
 
         return run
+
+    # Remote access: the support link plus the Home Assistant login staff use
+    # over it (ADR-0020). On Ubuntu the root updater runs the link; on an
+    # add-on this process does. The login is the same on both.
+
+    def _features(self) -> list[str]:
+        if self.haos_remote or self._can_self_update():
+            return list(FEATURES)
+        return [f for f in FEATURES if f not in ("remote", "ha_login")]
+
+    async def _task_remote_open(self, message: dict) -> dict:
+        if self.haos_remote:
+            params = message.get("params") or {}
+            output = await self.haos_remote.open(
+                hostname=str(params.get("hostname") or ""),
+                auth_key=str(params.get("auth_key") or ""),
+                minutes=params.get("minutes"),
+            )
+            self._publish_heartbeat()
+        else:
+            output = await self._task_root("remote_on")(message)
+        output = dict(output)
+        output["ha_login"] = await self._support_login_on()
+        return output
+
+    async def _task_remote_close(self, message: dict) -> dict:
+        if self.haos_remote:
+            output = await self.haos_remote.close()
+            self._publish_heartbeat()
+        else:
+            output = await self._task_root("remote_off")(message)
+        await self._support_login_off()
+        return output
+
+    async def _task_remote_status(self, message: dict) -> dict:
+        if self.haos_remote:
+            return self.haos_remote.state() or {"state": "off"}
+        return await self._task_root("remote_status")(message)
+
+    async def _support_login_on(self) -> dict:
+        """The Home Assistant login for this window, or why there is none."""
+        if not self.ha.connected:
+            return {"error": "Home Assistant is not connected"}
+        try:
+            login = await support_login.enable(self.ha)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not prepare the support login: %s", exc)
+            return {"error": str(exc)[:300]}
+        self.store.put("support_login", {"active": True, "at": now_iso()})
+        return login
+
+    async def _support_login_off(self) -> None:
+        if not self.ha.connected:
+            return  # the heartbeat check tries again once HA is back
+        try:
+            await support_login.disable(self.ha)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not disable the support login: %s", exc)
+            return
+        self.store.put("support_login", {"active": False, "at": now_iso()})
+
+    async def _close_stale_support_login(self) -> None:
+        """
+        The window ended without anyone pressing close (the timer on the
+        appliance closed it, or the box restarted): the login goes with it.
+        """
+        flag = self.store.get("support_login") or {}
+        if not flag.get("active"):
+            return
+        remote = self.haos_remote.state() if self.haos_remote else self._remote_state()
+        if (remote or {}).get("state") in ("on", "connecting"):
+            return
+        await self._support_login_off()
 
     def _remote_state(self) -> dict | None:
         """Remote access as the updater last left it, for the heartbeat."""
@@ -1307,6 +1505,10 @@ class EdgeAgent:
     async def _heartbeat_loop(self) -> None:
         while self._running:
             self._publish_heartbeat()
+            try:
+                await self._close_stale_support_login()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("support login check failed: %s", exc)
             # An update that found nothing to install does not restart us, so
             # its report is picked up here rather than only at startup.
             self._report_update_result()
@@ -1359,6 +1561,8 @@ class EdgeAgent:
             await self._drain()
             self.client.loop_stop()
             self.client.disconnect()
+        if self.haos_remote:
+            await self.haos_remote.close()
         await self.ha.close()
         self.store.close()
 

@@ -2,20 +2,35 @@
 Home Assistant automations, as the portal sees them.
 
 Automations are written and run in Home Assistant; AutoMatt never runs one of
-its own. The portal is a window onto them: which exist, whether each is on,
-when it last ran, and in plain terms what sets it off and what it does. The
-one thing it can change is the on/off switch, which is HA's own
-automation.turn_on / turn_off.
+its own (ADR-0016). The portal is a window onto them: which exist, whether
+each is on, when it last ran, and in plain terms what sets it off and what it
+does. It can switch one on or off, show why recent runs did or did not go
+through (HA's own traces), and — for the automations Home Assistant stores
+in its editor — read, save and delete the configuration, always validated by
+Home Assistant first (ADR-0019).
 
-This module only turns HA's state and configuration into that summary. It is
+This module only turns HA's state, configuration and traces into what the
+portal shows, and checks a configuration's shape before it goes to HA. It is
 pure, so it is tested without a Home Assistant.
 """
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 DOMAIN = "automation"
+
+# HA's editor stores each automation under an id it writes into
+# automations.yaml. Only those can be read and saved through the config API;
+# automations from packages or a hand-written YAML file have none and stay
+# read-only here.
+CONFIG_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# A configuration larger than this is not something anyone typed.
+MAX_CONFIG_BYTES = 64 * 1024
+# HA keeps the last five runs of each automation unless told otherwise.
+MAX_TRACES = 10
 
 # Bounds, so one enormous automation cannot make the report too large for the
 # broker. The portal shows a summary, not the full configuration.
@@ -43,6 +58,9 @@ def summarize(state: dict, config: dict | None) -> dict:
     }
     if attributes.get("mode"):
         summary["mode"] = str(attributes["mode"])[:40]
+    config_id = attributes.get("id")
+    if isinstance(config_id, str) and CONFIG_ID.match(config_id):
+        summary["config_id"] = config_id
     if config:
         if config.get("description"):
             summary["description"] = str(config["description"])[:500]
@@ -202,3 +220,123 @@ def _service_detail(data: dict) -> str | None:
         "title": "title",
     }
     return _detail(**{label: data.get(key) for key, label in interesting.items() if key in data})
+
+
+# --- why it did or did not run ---------------------------------------------
+
+# HA's `script_execution` for a run, in the words the portal uses.
+_OUTCOMES = {
+    "finished": "ran",
+    "failed_conditions": "condition_failed",
+    # Mode single/queued: it was already running, so this trigger was dropped.
+    "failed_single": "skipped",
+    "failed_max_runs": "skipped",
+    "aborted": "stopped",
+    "cancelled": "stopped",
+    "error": "error",
+}
+
+
+def summarize_traces(traces: list[dict], config: dict | None) -> list[dict]:
+    """
+    HA's recent runs of one automation, newest first, in plain terms.
+
+    Each run says what set it off, whether it went through, and if not, which
+    condition stopped it — that is what "it did not fire" usually means: the
+    trigger happened and a condition was false. `last_step` is HA's path to
+    where the run ended ("condition/1"), so the failing condition is the one
+    at that index in the configuration.
+    """
+    conditions = _listed(config, "conditions", "condition") if config else []
+    runs: list[dict] = []
+    ordered = sorted(
+        (t for t in traces if isinstance(t, dict)),
+        key=lambda t: str((t.get("timestamp") or {}).get("start") or ""),
+        reverse=True,
+    )
+    for trace in ordered[:MAX_TRACES]:
+        timestamp = trace.get("timestamp") or {}
+        execution = trace.get("script_execution")
+        if execution is None and trace.get("state") == "running":
+            outcome = "running"
+        else:
+            outcome = _OUTCOMES.get(str(execution), "unknown")
+        run: dict[str, Any] = {
+            "run_id": str(trace.get("run_id") or "")[:64],
+            "started_at": str(timestamp.get("start") or "")[:64],
+            "outcome": outcome,
+        }
+        if timestamp.get("finish"):
+            run["finished_at"] = str(timestamp["finish"])[:64]
+        if trace.get("trigger"):
+            run["trigger"] = str(trace["trigger"])[:MAX_DETAIL]
+        last_step = str(trace.get("last_step") or "")
+        if last_step:
+            run["last_step"] = last_step[:80]
+        if outcome == "condition_failed":
+            index = _step_index(last_step, "condition")
+            if index is not None and index < len(conditions):
+                run["condition"] = {"index": index, **_condition(conditions[index])}
+        if trace.get("error"):
+            run["error"] = str(trace["error"])[:300]
+        runs.append(run)
+    return runs
+
+
+def _step_index(path: str, section: str) -> int | None:
+    """"condition/1" -> 1; anything else -> None."""
+    parts = path.split("/")
+    if len(parts) >= 2 and parts[0] == section and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+# --- saving ------------------------------------------------------------------
+
+
+def check_config(config: Any) -> str | None:
+    """
+    The shape a configuration needs before Home Assistant is asked to judge
+    it. Returns what is wrong, or None.
+
+    This is not validation — Home Assistant validates, and its verdict is the
+    one that counts. It only refuses what is plainly not an automation, so a
+    pasted list or an empty object gets a clear answer instead of HA's.
+    """
+    if not isinstance(config, dict):
+        return "the configuration must be a mapping (alias, triggers, actions)"
+    if len(json.dumps(config, default=str)) > MAX_CONFIG_BYTES:
+        return "the configuration is too large"
+    if not isinstance(config.get("alias"), str) or not config["alias"].strip():
+        return "the automation needs an alias (its name)"
+    if not _listed(config, "triggers", "trigger"):
+        return "the automation needs at least one trigger"
+    if config.get("actions", config.get("action")) in (None, [], {}):
+        return "the automation needs at least one action"
+    return None
+
+
+def validation_sections(config: dict, plural: bool) -> dict:
+    """
+    The parts of a configuration HA's `validate_config` command checks.
+
+    HA 2024.10 renamed the keys to plurals and accepts both in an automation;
+    the validation command takes the form of the version it runs.
+    """
+    names = (("triggers", "trigger"), ("conditions", "condition"), ("actions", "action"))
+    sections: dict[str, Any] = {}
+    for new, old in names:
+        value = config.get(new, config.get(old))
+        if value is None:
+            continue
+        sections[new if plural else old] = value
+    return sections
+
+
+def validation_errors(result: dict) -> list[str]:
+    """`validate_config`'s answer, as a list of what HA said is wrong."""
+    errors: list[str] = []
+    for section, verdict in (result or {}).items():
+        if isinstance(verdict, dict) and verdict.get("valid") is False:
+            errors.append(f"{section}: {verdict.get('error') or 'invalid'}"[:300])
+    return errors

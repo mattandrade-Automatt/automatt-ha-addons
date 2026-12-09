@@ -289,6 +289,96 @@ class HomeAssistantAdapter:
         config = (result.get("result") or {}).get("config")
         return config if isinstance(config, dict) else None
 
+    # --- automations: history, validation, saving (ADR-0019) ---------------
+
+    async def request(self, message: dict) -> Any:
+        """
+        One WebSocket command whose answer is needed: the result, or a
+        RuntimeError carrying Home Assistant's own message.
+        """
+        result = await self._send(dict(message))
+        if not result.get("success"):
+            error = result.get("error") or {}
+            raise RuntimeError(str(error.get("message") or error.get("code") or "Home Assistant refused")[:300])
+        return result.get("result")
+
+    def version_at_least(self, year: int, month: int) -> bool:
+        """Whether the connected HA is `year.month` or newer ("2024.10.3" -> (2024, 10))."""
+        try:
+            major, minor = (int(part) for part in str(self.ha_version or "").split(".")[:2])
+        except ValueError:
+            return True  # dev builds and unknown versions: assume current
+        return (major, minor) >= (year, month)
+
+    async def automation_traces(self, config_id: str) -> list[dict]:
+        """The runs HA kept for one automation (the last five unless configured otherwise)."""
+        result = await self.request({"type": "trace/list", "domain": "automation", "item_id": config_id})
+        return result if isinstance(result, list) else []
+
+    async def validate_automation(self, sections: dict) -> dict:
+        """HA's own verdict on triggers, conditions and actions, without saving anything."""
+        result = await self.request({"type": "validate_config", **sections})
+        return result if isinstance(result, dict) else {}
+
+    async def _rest(self, method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> tuple[int, Any]:
+        """
+        A REST call to HA's API. Returns (status, decoded body).
+
+        The automation config API is REST only. On an add-on the base is the
+        Supervisor's proxy (http://supervisor/core), which forwards /api/….
+        """
+        url = f"{self._base_url}{path}"
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
+            method=method,
+        )
+
+        def send() -> tuple[int, Any]:
+            context = None
+            if url.startswith("https") and not self._verify_tls:
+                context = ssl._create_unverified_context()
+            try:
+                with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+                    raw = response.read().decode("utf-8")
+                    status = response.status
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", "replace")
+                status = exc.code
+            try:
+                return status, json.loads(raw) if raw else None
+            except ValueError:
+                return status, raw
+
+        return await asyncio.to_thread(send)
+
+    async def automation_config_by_id(self, config_id: str) -> dict | None:
+        """The stored configuration of an editor automation, or None if HA has no such id."""
+        status, body = await self._rest("GET", f"/api/config/automation/config/{config_id}")
+        if status == 404:
+            return None
+        if status != 200 or not isinstance(body, dict):
+            raise RuntimeError(_rest_error(status, body))
+        return body
+
+    async def save_automation(self, config_id: str, config: dict) -> None:
+        """
+        Writes one automation through HA's config API.
+
+        HA validates it, writes automations.yaml and reloads only that
+        automation — the same path its own editor takes. A refusal raises with
+        HA's explanation ("Message malformed: …").
+        """
+        status, body = await self._rest("POST", f"/api/config/automation/config/{config_id}", config)
+        if status != 200:
+            raise RuntimeError(_rest_error(status, body))
+
+    async def delete_automation(self, config_id: str) -> None:
+        status, body = await self._rest("DELETE", f"/api/config/automation/config/{config_id}")
+        if status not in (200, 404):
+            raise RuntimeError(_rest_error(status, body))
+
     async def call_service(
         self, domain: str, service: str, entity_id: str, data: dict | None = None
     ) -> bool:
@@ -307,3 +397,12 @@ class HomeAssistantAdapter:
             }
         )
         return bool(result.get("success"))
+
+
+def _rest_error(status: int, body: Any) -> str:
+    """HA's explanation of a refused REST call, never more than one line of it."""
+    if isinstance(body, dict) and body.get("message"):
+        return str(body["message"])[:300]
+    if status == 401:
+        return "Home Assistant refused the token (the config API needs an administrator)"
+    return f"Home Assistant answered HTTP {status}"

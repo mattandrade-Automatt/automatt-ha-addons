@@ -1,0 +1,14 @@
+{
+  "login_server": "https://vpn.automatt.tech:8443",
+  "tailscale": {
+    "version": "1.106.4",
+    "x86_64": {
+      "url": "https://pkgs.tailscale.com/stable/tailscale_1.106.4_amd64.tgz",
+      "sha256": "b2ed0c7b6109669d690ceef57e9112a0fc24f45c5cafacdc2ae999a91d1050f1"
+    },
+    "aarch64": {
+      "url": "https://pkgs.tailscale.com/stable/tailscale_1.106.4_arm64.tgz",
+      "sha256": "60f9338104b1fef6cb1a9bfc2343ada46af245f31ec725851df267b8fa4d987d"
+    }
+  }
+}

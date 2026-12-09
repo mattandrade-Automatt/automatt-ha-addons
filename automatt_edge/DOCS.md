@@ -19,6 +19,23 @@ used once and then cleared from the configuration.
 You don't need a Home Assistant access token: the add-on is given one
 automatically.
 
+## Remote support
+
+When you ask AutoMatt for help, staff can open remote support from the
+portal for a limited time (30 minutes to 8 hours). The add-on then joins
+AutoMatt's own support network, and staff can open this Home Assistant's
+screen, plus SSH if the SSH add-on is installed with AutoMatt's keys.
+Nothing else on your network is reachable, and opening and closing appear in
+your activity log in the portal.
+
+Staff sign in as a separate user named **AutoMatt Support**, never as you.
+That user is switched on with a new password when support opens, and
+switched off with a password nobody knows when it closes. You will see it
+under **Settings → People**; please leave it in place.
+
+Remote support closes by itself when its time is up, and is always closed
+after the add-on or the machine restarts.
+
 ## Updates
 
 New versions appear here like any other add-on update. The portal can't
