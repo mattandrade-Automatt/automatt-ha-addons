@@ -39,6 +39,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import haos
+
 log = logging.getLogger("automatt.edge.haos_remote")
 
 # Shipped next to this module by haos-addon/sync.py, from edge/packaging.
@@ -49,9 +51,47 @@ MAX_MINUTES = 8 * 60
 
 # Where the forwarders send what arrives over the support network. Home
 # Assistant is `homeassistant` on the add-on network; the host (where an SSH
-# add-on listens on port 22) is the network's gateway.
-HA_TARGET = ("homeassistant", 8123)
+# add-on listens on port 22) is the network's gateway. Staff always open
+# :8123; the port Home Assistant really listens on varies (`server_port`
+# in its http settings — one customer's is 80), so it is looked up.
+HA_HOST = "homeassistant"
+HA_TARGET: tuple[str, int] | None = None
 SSH_TARGET = ("172.30.32.1", 22)
+HA_PORT_GUESSES = (8123, 80, 443)
+
+
+def _supervisor_ha_port() -> int | None:
+    """The port the Supervisor says Home Assistant listens on."""
+    try:
+        info = haos._supervisor("GET", "/core/info", timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Supervisor /core/info: %s", exc)
+        return None
+    data = info.get("data") if isinstance(info, dict) else None
+    port = (data or {}).get("port")
+    return port if isinstance(port, int) and 0 < port < 65536 else None
+
+
+async def _answers(host: str, port: int) -> bool:
+    try:
+        _reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    return True
+
+
+async def find_ha_target() -> tuple[str, int]:
+    """Home Assistant's real address: the Supervisor's word, else the first usual port that answers."""
+    if HA_TARGET:
+        return HA_TARGET
+    port = await asyncio.to_thread(_supervisor_ha_port)
+    candidates = ([port] if port else []) + [p for p in HA_PORT_GUESSES if p != port]
+    for candidate in candidates:
+        if await _answers(HA_HOST, candidate):
+            return (HA_HOST, candidate)
+    log.warning("Home Assistant did not answer on %s; forwarding to 8123 anyway", candidates)
+    return (HA_HOST, 8123)
 
 _HOSTNAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _AUTH_KEY = re.compile(r"^[A-Za-z0-9_-]{8,200}$")
@@ -222,7 +262,9 @@ class HaosRemote:
     async def _listen(self) -> None:
         if self._servers:
             return
-        for port, target in ((8123, HA_TARGET), (22, SSH_TARGET)):
+        ha = await find_ha_target()
+        log.info("remote access forwards 8123 to Home Assistant at %s:%s", *ha)
+        for port, target in ((8123, ha), (22, SSH_TARGET)):
             try:
                 server = await asyncio.start_server(
                     lambda r, w, t=target: _forward(r, w, t), host="127.0.0.1", port=port

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Remote support reaches the Home Assistant screen when Home Assistant listens
+  on a port other than 8123 (its `server_port`): the add-on asks the
+  Supervisor which port it uses. Staff still open :8123.
+
 ## 0.4.0
 
 - Automations: the portal can show why recent runs of an automation did or

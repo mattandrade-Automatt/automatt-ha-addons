@@ -3,7 +3,7 @@
 # The same agent as the Ubuntu .deb. Version tracks edge/pyproject.toml;
 # sync.py keeps the two in step.
 name: AutoMatt Edge
-version: "0.4.0"
+version: "0.4.1"
 slug: automatt_edge
 description: Connects this Home Assistant to the AutoMatt host portal.
 url: https://automatt.tech
@@ -17,6 +17,9 @@ boot: auto
 # Reads device states and runs lock, light and climate commands. The
 # Supervisor's proxy hands the add-on a token, so nobody creates one.
 homeassistant_api: true
+# Read-only Supervisor information (the default role): which port Home
+# Assistant listens on, so remote support reaches its screen (ADR-0020).
+hassio_api: true
 options:
   portal_url: "https://api.automatt.tech"
   pairing_code: ""
