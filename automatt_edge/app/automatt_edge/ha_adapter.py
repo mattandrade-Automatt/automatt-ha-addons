@@ -187,6 +187,13 @@ class HomeAssistantAdapter:
             # supervisor reconnects; it must not take the process down.
             log.warning("Home Assistant connection lost: %s", exc)
             self.connected = False
+        else:
+            # A NORMAL close (Home Assistant restarting or updating) ends the
+            # loop without an exception. Missing this left ME WE "connected"
+            # with no events for 18 hours on 11 December: the supervisor never
+            # reconnected and the heartbeat kept saying all was well.
+            log.warning("Home Assistant closed the connection")
+            self.connected = False
 
     async def _handle_event(self, message: dict) -> None:
         if not self._state_handler:

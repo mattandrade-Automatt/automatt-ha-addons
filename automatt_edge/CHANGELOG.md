@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+- Readings keep flowing after Home Assistant restarts or updates. When Home
+  Assistant closed the connection normally, the add-on did not notice, so it
+  never reconnected and stopped sending sensor changes while still showing
+  as connected.
+
 ## 0.4.2
 
 - The AutoMatt Support login works every time remote support opens, not just

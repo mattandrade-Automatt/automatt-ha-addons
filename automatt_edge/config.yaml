@@ -3,7 +3,7 @@
 # The same agent as the Ubuntu .deb. Version tracks edge/pyproject.toml;
 # sync.py keeps the two in step.
 name: AutoMatt Edge
-version: "0.4.2"
+version: "0.4.3"
 slug: automatt_edge
 description: Connects this Home Assistant to the AutoMatt host portal.
 url: https://automatt.tech
